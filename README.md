@@ -69,9 +69,12 @@ JAVA_HOME=/opt/android/jdk17 FAHRTKOSTEN_SIGNATUR=/pfad/zur/signatur python3 and
 ```
 
 **Signaturschlüssel:** `fahrtkosten.keystore` + `passwort.txt`, Ordner `android/signatur/` oder `FAHRTKOSTEN_SIGNATUR`.
-Er liegt **nicht** im Repo. Ab Version 3.0 (in der Cloud gebaut) gilt ein neuer Schlüssel
-(SHA-256 des Zertifikats `763baa59…edad4`). Für jedes Update denselben Schlüssel verwenden, sonst lässt sich die APK
-nicht über die installierte App spielen. Fehlt der Ordner, legt der Build einen neuen Schlüssel an.
+Er liegt **nicht** im Repo. Ab Version 3.8 gilt ein neuer Schlüssel (SHA-256 des Zertifikats `ee5a441b…c30b9a`),
+lokal unter `Desktop\Referendariat\Reisekosten\Fahrtkosten-Signatur` (Build mit `FAHRTKOSTEN_SIGNATUR` auf diesen Ordner).
+Der Schlüssel von Version 3.0–3.7 (`763baa59…edad4`, in der Cloud angelegt) ist verloren: Wer 3.7 oder älter installiert hat,
+speichert in der App eine Sicherung, deinstalliert sie, installiert 3.8 und liest die Sicherung wieder ein.
+Für jedes Update denselben Schlüssel verwenden, sonst lässt sich die APK nicht über die installierte App spielen.
+Fehlt der Ordner, legt der Build einen neuen Schlüssel an.
 
 ## Repository
 
