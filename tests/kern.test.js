@@ -243,3 +243,62 @@ test("PDF: lange Schuladressen in Spalte 5b werden lesbar gekürzt statt abgesch
   assert.ok(Array.isArray(w.Seminarveranstaltung_in_Ort));
   assert.match(w.Seminarveranstaltung_in_Ort[2], /^BBS Lingen Technik und Gestaltung, 49809 Lingen \/ Studienseminar, 49090 Osnabrück$/);
 });
+
+// ---------- Version 3.9: Treffpunkt (z. B. Pendlerparkplatz), „Dienstgeschäft in“, Pkw bis Treffpunkt
+const ORTE_TP = {
+  orte: [...ORTE.orte, { name: "Pendlerparkplatz", typ: "treffpunkt", adresse: "Pendlerparkplatz A1, 49000 Musterstadt" }],
+  entfernungen: [...ORTE.entfernungen, { a: "Wohnung", b: "Pendlerparkplatz", km: 4 }, { a: "Pendlerparkplatz", b: "Seminar", km: 31 }],
+};
+const SEMINAR = "Studienseminar, Winkelhausenstraße 6, 49090 Osnabrück";
+
+test("Treffpunkt steht nie als Ort des Dienstgeschäfts in der Anlage, auch bei eigener Fahrt darüber", () => {
+  const r = rechne({ route: ["Wohnung", "Pendlerparkplatz", "Seminar", "Wohnung"], mitfahrende: "Anna" }, ORTE_TP);
+  assert.deepEqual(r.fehler, []);
+  assert.equal(r.dienstgeschaeftIn, SEMINAR);
+  assert.equal(r.treffpunkt, "Pendlerparkplatz");
+  assert.equal(r.km, 70);
+});
+
+test("Pkw bis Treffpunkt, dann Mitfahrt: nur eigene km, Studienseminar als Dienstgeschäft", () => {
+  const f = fahrt({ route: ["Wohnung", "Pendlerparkplatz", "Wohnung"], verkehrsmittel: "zubringer", fahrer: "Simon" });
+  const r = K.berechne(f, ORTE_TP, HEUTE);
+  assert.deepEqual(r.fehler, []);
+  assert.equal(r.km, 8);
+  assert.equal(r.dienstgeschaeftIn, SEMINAR);
+  const w = K.werteAnlage(PROFIL, [{ f, r }]);
+  assert.deepEqual(w.Seminarveranstaltung_in_Ort[0], SEMINAR);
+  assert.equal(w.Strecke, "8");
+  assert.match(w.Begruendung, /ab Pendlerparkplatz Mitfahrt bei Simon, keine Fahrtkosten/);
+  const a = K.werteAntrag(PROFIL, [{ f, r }], 1);
+  assert.match(a.Erlaeuterungen, /nur bis zum Treffpunkt Pendlerparkplatz, ab dort Mitfahrt ohne Fahrtkosten bei Simon/);
+});
+
+test("Pkw bis Treffpunkt: Fahrer fehlt oder mitgefahrene Strecke in der Route ist ein Fehler", () => {
+  const ohneFahrer = rechne({ route: ["Wohnung", "Pendlerparkplatz", "Wohnung"], verkehrsmittel: "zubringer" }, ORTE_TP);
+  assert.match(ohneFahrer.fehler.join(), /wer ab dem Treffpunkt gefahren ist/);
+  const zuWeit = rechne({ route: ["Wohnung", "Pendlerparkplatz", "Seminar", "Wohnung"], verkehrsmittel: "zubringer", fahrer: "Simon" }, ORTE_TP);
+  assert.match(zuWeit.fehler.join(), /nur die eigene Strecke/);
+});
+
+test("Dienstgeschäft in: ausdrücklich gewählt geht vor, gelöschter Ort wird gemeldet, Umbenennen zieht nach", () => {
+  const r = rechne({ route: ["Wohnung", "Seminar", "Wohnung"], dienstort: "BBS Nord" }, ORTE_TP);
+  assert.equal(r.dienstgeschaeftIn, "BBS Nord, Nordring 10, 49090 Osnabrück");
+  assert.match(rechne({ dienstort: "Weg" }, ORTE_TP).fehler.join(), /gibt es nicht mehr/);
+  const g = K.ortUmbenennen(fahrt({ dienstort: "Seminar" }), "Seminar", "Studienseminar");
+  assert.deepEqual(g.route, ["Wohnung", "Studienseminar", "Wohnung"]);
+  assert.equal(g.dienstort, "Studienseminar");
+});
+
+test("Fahrt aus einem Satz: nur bekannte Orte, gültige Zeiten, Vorlage aus der letzten gleichen Fahrt", () => {
+  const vorlage = fahrt({ datum: "2026-10-01", route: ["Wohnung", "Pendlerparkplatz", "Wohnung"], verkehrsmittel: "zubringer",
+    fahrer: "Simon", grund: "G4", begruendung: "Fahrgemeinschaft" });
+  const { entwurf, hinweise } = K.entwurfAusKi({ route: ["Wohnung", "Pendlerparkplatz", "Mond", "Wohnung"], verkehrsmittel: "zubringer",
+    abfahrt: "7:00", ankunft: "25:00", datum: "quatsch" }, ORTE_TP, [vorlage], HEUTE);
+  assert.deepEqual(entwurf.route, ["Wohnung", "Pendlerparkplatz", "Wohnung"]);
+  assert.equal(entwurf.abfahrt, "07:00");
+  assert.equal(entwurf.ankunft, "18:00");     // ungültig, deshalb aus der Vorlage
+  assert.equal(entwurf.datum, HEUTE);
+  assert.equal(entwurf.grund, "G4");
+  assert.equal(entwurf.fahrer, "Simon");
+  assert.match(hinweise.join(), /Mond/);
+});

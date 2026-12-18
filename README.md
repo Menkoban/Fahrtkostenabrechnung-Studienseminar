@@ -5,7 +5,7 @@ Studienseminare) automatisch aus – nach dem Leitfaden des RLSB, Stand 01.01.20
 
 ## App (Handy und PC)
 
-Alle Wege mit demselben Stand (Version 3.8). Auf dem Home-Bildschirm heißt die App kurz „Fahrtkosten“.
+Webseite, `Fahrtkosten-App.html` und Artefakt: Version 3.9. `Fahrtkosten.apk` im Repo ist noch 3.8 (die 3.9-APK braucht den Signaturschlüssel, der nur lokal liegt). Auf dem Home-Bildschirm heißt die App kurz „Fahrtkosten“.
 Logo „Fahrschein“: Quelle in `android/symbol.js` (`node android/symbol.js` erzeugt alle Symbolgrößen und `app/symbol.png`).
 
 | Datei | Für | Daten liegen |
