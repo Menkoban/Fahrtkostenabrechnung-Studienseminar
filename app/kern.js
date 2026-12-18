@@ -99,6 +99,21 @@
     return (typA === "wohnung" && typB === "ausbildungsschule") || (typA === "ausbildungsschule" && typB === "wohnung");
   }
 
+  /** Treffpunkte (z. B. Pendlerparkplatz) gehören zum Reiseweg, nie zum Ort des Dienstgeschäfts. */
+  function istTreffpunkt(o) { return !!o && o.typ === "treffpunkt"; }
+  /** Privater Pkw: selbst gefahren oder nur bis zum Treffpunkt (danach Mitfahrt). */
+  function istPkw(f) { return f.verkehrsmittel === "pkw" || f.verkehrsmittel === "zubringer"; }
+  function zaehltKm(f) { return istPkw(f) || f.verkehrsmittel === "fahrrad"; }
+
+  /** Wohnanschrift ohne PLZ (z. B. nur „Sachsenring 9“): aus dem Ort „Wohnung“ ergänzen. */
+  function vollesProfil(profil, orte) {
+    const p = { ...profil };
+    const hatPlz = (s) => /\b\d{5}\b/.test(s || "");
+    const wohnung = ((orte && orte.orte) || []).find((o) => o.typ === "wohnung");
+    if (!hatPlz(p.wohnanschrift) && wohnung && hatPlz(wohnung.adresse)) p.wohnanschrift = wohnung.adresse;
+    return p;
+  }
+
   function ortsbezeichnung(o) {
     return { wohnung: "Wohnort", ausbildungsschule: "Dienstort" }[o.typ] || o.name;
   }
@@ -138,7 +153,7 @@
    * Ausnahme: Fahrten in der Einführungswoche (f.einfuehrung) – dann gibt es noch keinen Dienst an der Schule.
    */
   function vergleicheMitDienststaette(f, orte, katalog, route, r) {
-    if (orte.streckeAb !== "kuerzer" || istMehrtaegig(f) || f.einfuehrung) return;
+    if (orte.streckeAb !== "kuerzer" || istMehrtaegig(f) || f.einfuehrung || f.verkehrsmittel === "zubringer") return;
     const schule = (orte.orte || []).find((o) => o.typ === "ausbildungsschule");
     if (!schule || katalog[route[0]].typ !== "wohnung") return;
     // Nur Tage ohne Unterricht: wer vorher unterrichtet, startet ohnehin an der Schule
@@ -205,7 +220,17 @@
     r.beginnIn = ortsbezeichnung(gezaehlt[0][0]);
     r.endeIn = ortsbezeichnung(gezaehlt[gezaehlt.length - 1][1]);
     vergleicheMitDienststaette(f, orte, katalog, route, r);
-    const ziele = [...new Set(route)].map((s) => katalog[s]).filter((o) => o.typ !== "wohnung" && o.typ !== "ausbildungsschule");
+    // Ort des Dienstgeschäfts: ausdrücklich gewählt, sonst aus der Route (ohne Wohnung, Schule, Treffpunkte),
+    // sonst bei Seminarveranstaltungen das Studienseminar (z. B. Fahrt nur bis zum Treffpunkt, dann Mitfahrt)
+    let ziele = [...new Set(route)].map((s) => katalog[s]).filter((o) => o.typ !== "wohnung" && o.typ !== "ausbildungsschule" && !istTreffpunkt(o));
+    if (f.dienstort && !katalog[f.dienstort]) r.fehler.push(`Den gewählten Ort des Dienstgeschäfts „${f.dienstort}“ gibt es nicht mehr: bitte neu wählen`);
+    else if (f.dienstort) ziele = [katalog[f.dienstort]];
+    else if (!ziele.length && (f.anlass || "a") === "a") {
+      const seminar = (orte.orte || []).find((o) => o.typ === "seminar");
+      if (seminar) ziele = [seminar];
+    }
+    if (!ziele.length && !f.dienstort) r.fehler.push("Ort des Dienstgeschäfts fehlt: bitte unter „Dienstgeschäft in“ wählen");
+    r.treffpunkt = route.find((s) => istTreffpunkt(katalog[s])) || "";
     r.dienstgeschaeftIn = ziele.map((o) => o.adresse || o.name).join(" / ");
     r.dienstgeschaeftKurz = [1, 2].map((stufe) => ziele.map((o) => kurzeAdresse(o.adresse || o.name, stufe)).join(" / "));
     // Endet die Route nicht wieder zu Hause bzw. an der Schule, fehlt meist die Rückfahrt – und mit ihr die Hälfte der km
@@ -221,7 +246,7 @@
     }
     if (f.anlass === "d" && !(f.anlassText || "").trim()) r.fehler.push("Sonstiger Anlass braucht eine Beschreibung");
     if (f.grund) {
-      if (f.verkehrsmittel !== "pkw") r.fehler.push("G1–G5 gilt nur für den privaten Pkw");
+      if (!istPkw(f)) r.fehler.push("G1–G5 gilt nur für den privaten Pkw");
       if (!(f.begruendung || "").trim()) r.fehler.push(`${f.grund} ohne Begründung wird abgelehnt`);
     }
     if (ende > heute) r.fehler.push(ende === f.datum ? "Datum liegt in der Zukunft" : "Die Reise ist noch nicht beendet");
@@ -230,7 +255,15 @@
     if (heute > r.fristEnde) r.fehler.push(`Frist abgelaufen (endete ${deDatum(r.fristEnde)})`);
     else if (tageZwischen(heute, r.fristEnde) <= 30) r.hinweise.push(`Frist endet am ${deDatum(r.fristEnde)}`);
 
-    if (f.verkehrsmittel === "pkw") {
+    if (istPkw(f)) {
+      if (f.verkehrsmittel === "zubringer") {
+        if (!(f.fahrer || "").trim()) r.fehler.push("Bitte angeben, wer ab dem Treffpunkt gefahren ist");
+        if (!r.treffpunkt) r.hinweise.push("Kein Treffpunkt in der Route: Ort mit der Art „Treffpunkt“ anlegen (z. B. Pendlerparkplatz)");
+        // Nur die selbst gefahrene Strecke gehört in die Route, sonst würde die mitgefahrene Strecke abgerechnet
+        if (route.some((s) => !["wohnung", "ausbildungsschule", "treffpunkt"].includes(katalog[s].typ))) {
+          r.fehler.push("Bei „Pkw bis Treffpunkt“ gehört nur die eigene Strecke in die Route: nur bis zum Treffpunkt und zurück");
+        }
+      }
       r.satz = f.grund ? SATZ_GROSS : SATZ_KLEIN;
       r.wegstrecke = Math.round(r.km * r.satz * 100) / 100;
       if (!f.grund && r.wegstrecke > DECKEL_KLEIN) {
@@ -238,7 +271,7 @@
         r.gedeckelt = true;
         r.hinweise.push("Auf 125 € je Reise gedeckelt");
       }
-      if (!f.grund && (f.mitfahrende || "").trim()) r.hinweise.push("Fahrgemeinschaft: mit G4 gibt es 0,38 €/km");
+      if (!f.grund && ((f.mitfahrende || "").trim() || f.verkehrsmittel === "zubringer")) r.hinweise.push("Fahrgemeinschaft: mit G4 gibt es 0,38 €/km");
       else if (!f.grund && f.unterrichtBis && f.veranstVon) r.hinweise.push("Unterricht und Seminar am selben Tag: G2 prüfen");
     } else if (f.verkehrsmittel === "mitfahrt") {
       // Mitfahrt in einer Fahrgemeinschaft: keine Fahrtkosten, Tagegeld bleibt
@@ -317,9 +350,77 @@
     return r;
   }
 
-  function g4Vorschlag(f) {
+  function g4Vorschlag(f, orte) {
+    if (f.verkehrsmittel === "zubringer") {
+      const fahrer = (f.fahrer || "").trim();
+      const tp = treffpunktVon(f, orte);
+      return fahrer ? `Fahrgemeinschaft mit ${fahrer} ab ${tp || "Treffpunkt"}, dadurch kostengünstiger` : "";
+    }
     const namen = (f.mitfahrende || "").trim();
     return namen ? `Fahrgemeinschaft mit ${namen} (ebenfalls Landesbedienstete), dadurch kostengünstiger als Einzelfahrten` : "";
+  }
+
+  function treffpunktVon(f, orte) {
+    const route = f.route || [];
+    const liste = (orte && orte.orte) || [];
+    if (liste.length) return route.find((s) => liste.some((o) => o.name === s && o.typ === "treffpunkt")) || "";
+    return route.length > 2 ? route[1] : "";
+  }
+
+  /** Zusatz zur Begründung bei „Pkw bis Treffpunkt, dann Mitfahrt“ (Spalte 10 der Anlage). */
+  function zubringerText(f, r) {
+    const fahrer = (f.fahrer || "").trim();
+    const b = f.begruendung || "";
+    // Steht Treffpunkt und Fahrer schon in der Begründung (G4-Vorschlag), reicht ein kurzer Zusatz
+    if (r.treffpunkt && b.includes(r.treffpunkt) && fahrer && b.includes(fahrer)) return "ab dort Mitfahrt, keine Fahrtkosten";
+    return `ab ${r.treffpunkt || "Treffpunkt"} Mitfahrt bei ${fahrer}, keine Fahrtkosten`;
+  }
+
+  /** Ein Ort wurde umbenannt: Route und gewähltes Dienstgeschäft einer Fahrt nachziehen. */
+  function ortUmbenennen(f, alt, neu) {
+    const g = { ...f, route: (f.route || []).map((s) => (s === alt ? neu : s)) };
+    if (g.dienstort === alt) g.dienstort = neu;
+    return g;
+  }
+
+  const VERKEHRSMITTEL = ["pkw", "zubringer", "mitfahrt", "oepnv", "fahrrad"];
+  /**
+   * Fahrt aus einem Satz: Claude liefert JSON, hier wird daraus ein geprüfter Entwurf.
+   * Nur bekannte Orte, Uhrzeiten HH:MM, Datum JJJJ-MM-TT. Grund, Begründung und Fahrer kommen aus der
+   * letzten Fahrt mit gleicher Route und gleichem Verkehrsmittel. Gespeichert wird erst nach Prüfung im Formular.
+   */
+  function entwurfAusKi(j, orte, vorlagen, heute) {
+    j = j && typeof j === "object" ? j : {};
+    heute = heute || isoHeute();
+    const namen = new Set(((orte && orte.orte) || []).map((o) => o.name));
+    const hinweise = [];
+    const text = (v) => (typeof v === "string" ? v.trim() : "");
+    const zeit = (v) => {
+      const m = /^(\d{1,2}):(\d{2})$/.exec(text(v));
+      return m && +m[1] < 24 && +m[2] < 60 ? `${m[1].padStart(2, "0")}:${m[2]}` : "";
+    };
+    const route = (Array.isArray(j.route) ? j.route : []).map(text).filter(Boolean);
+    const unbekannt = [...new Set(route.filter((s) => !namen.has(s)))];
+    if (unbekannt.length) hinweise.push(`Unbekannte Orte weggelassen: ${unbekannt.join(", ")}. Bitte in der Route wählen oder unter „Meine Daten“ anlegen.`);
+    const verkehrsmittel = VERKEHRSMITTEL.includes(j.verkehrsmittel) ? j.verkehrsmittel : "pkw";
+    const e = { id: "f-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), neu: true,
+      datum: /^\d{4}-\d{2}-\d{2}$/.test(text(j.datum)) ? text(j.datum) : heute,
+      route: route.filter((s) => namen.has(s)),
+      unterrichtVon: zeit(j.unterrichtVon), unterrichtBis: zeit(j.unterrichtBis), abfahrt: zeit(j.abfahrt), ankunft: zeit(j.ankunft),
+      veranstVon: zeit(j.veranstVon), veranstBis: zeit(j.veranstBis), anlass: j.anlass === "d" ? "d" : "a", anlassText: text(j.anlassText),
+      verkehrsmittel, fahrer: text(j.fahrer), mitfahrende: text(j.mitfahrende), grund: "", begruendung: "",
+      fahrkarte: 0, sonstige: 0, notiz: "", abgerechnetAm: "", einfuehrung: false };
+    const vorlage = [...(vorlagen || [])].sort((a, b) => (b.datum || "").localeCompare(a.datum || ""))
+      .find((v) => v.verkehrsmittel === verkehrsmittel && (v.route || []).join(">") === e.route.join(">"));
+    if (vorlage) {
+      e.grund = vorlage.grund || ""; e.begruendung = vorlage.begruendung || "";
+      if (!e.fahrer) e.fahrer = vorlage.fahrer || "";
+      if (!e.mitfahrende) e.mitfahrende = vorlage.mitfahrende || "";
+      for (const k of ["abfahrt", "ankunft", "veranstVon", "veranstBis"]) if (!e[k]) e[k] = vorlage[k] || "";
+      if (vorlage.dienstort) e.dienstort = vorlage.dienstort;
+    }
+    if (text(j.rueckfrage)) hinweise.push(text(j.rueckfrage));
+    return { entwurf: e, hinweise };
   }
 
   function g2Vorschlag(f) {
@@ -337,10 +438,11 @@
     let summe = 0;
     fahrten.forEach(({ f, r }, i) => {
       const n = i === 0 ? "" : String(i);
-      const zaehlt = f.verkehrsmittel === "pkw" || f.verkehrsmittel === "fahrrad";
+      const zaehlt = zaehltKm(f);
       if (zaehlt) summe += r.km;
       const mitfahrende = (f.mitfahrende || "").trim();
       const begruendung = f.verkehrsmittel === "mitfahrt" ? `Mitfahrt bei ${(f.fahrer || "").trim()}, keine Fahrtkosten`
+        : f.verkehrsmittel === "zubringer" ? [f.begruendung || "", zubringerText(f, r)].filter(Boolean).join("; ")
         : [f.begruendung || "", mitfahrende && !(f.begruendung || "").includes(mitfahrende) ? `Mitfahrende: ${mitfahrende}` : ""].filter(Boolean).join("; ");
       Object.assign(w, {
         [`Datum${n}`]: deDatum(f.datum, true),
@@ -376,9 +478,26 @@
   /** Erläuterungen zu Fahrgemeinschaften: Namen der Mitfahrenden bzw. wer gefahren ist (verlangt das Formular). */
   function fahrgemeinschaftText(fahrten) {
     const text = [];
+    const tag = (f) => deDatum(f.datum).slice(0, 6);
     const gefahren = fahrten.filter(({ f }) => f.verkehrsmittel === "pkw" && (f.mitfahrende || "").trim());
     if (gefahren.length) {
-      text.push("Fahrgemeinschaft, mitfahrende Personen: " + gefahren.map(({ f }) => `${deDatum(f.datum).slice(0, 6)} ${f.mitfahrende.trim()}`).join("; ") + ".");
+      // Gleiche Mitfahrende zusammenfassen: „Anna (02.11., 03.11.)“ statt jedes Datum einzeln mit Namen
+      const jeName = new Map();
+      for (const { f } of gefahren) jeName.set(f.mitfahrende.trim(), [...(jeName.get(f.mitfahrende.trim()) || []), tag(f)]);
+      text.push("Fahrgemeinschaft, mitfahrende Personen: " + [...jeName].map(([n, t]) => `${n} (${t.join(", ")})`).join("; ") + ".");
+    }
+    // Selbst gefahren über einen Treffpunkt: Umweg zur Aufnahme der Mitfahrenden
+    const umweg = fahrten.filter(({ f, r }) => f.verkehrsmittel === "pkw" && r.treffpunkt && (f.mitfahrende || "").trim());
+    for (const tp of [...new Set(umweg.map(({ r }) => r.treffpunkt))]) {
+      text.push(`Fahrten über Treffpunkt ${tp} zur Aufnahme der Mitfahrenden (${umweg.filter(({ r }) => r.treffpunkt === tp).map(({ f }) => tag(f)).join(", ")}).`);
+    }
+    // Pkw nur bis zum Treffpunkt, ab dort Mitfahrt
+    const zu = fahrten.filter(({ f }) => f.verkehrsmittel === "zubringer");
+    for (const tp of [...new Set(zu.map(({ r }) => r.treffpunkt || ""))]) {
+      const jeFahrer = new Map();
+      for (const { f, r } of zu) if ((r.treffpunkt || "") === tp) jeFahrer.set((f.fahrer || "").trim(), [...(jeFahrer.get((f.fahrer || "").trim()) || []), tag(f)]);
+      const liste = [...jeFahrer].map(([n, t]) => `bei ${n} (${t.join(", ")})`).join("; ");
+      text.push(`Privater Pkw nur bis zum Treffpunkt${tp ? " " + tp : ""}, ab dort Mitfahrt ohne Fahrtkosten ${liste}.`);
     }
     const mit = fahrten.filter(({ f }) => f.verkehrsmittel === "mitfahrt");
     if (mit.length) {
@@ -410,8 +529,8 @@
 
     const mittel = new Set(fahrten.map(({ f }) => f.verkehrsmittel));
     if (mittel.has("oepnv")) w.OBJ4 = true;
-    if (fahrten.some(({ f }) => f.verkehrsmittel === "pkw" && !f.grund)) w.OBJ6 = true;
-    if (fahrten.some(({ f }) => f.verkehrsmittel === "pkw" && f.grund)) w.OBJ7 = true;
+    if (fahrten.some(({ f }) => istPkw(f) && !f.grund)) w.OBJ6 = true;
+    if (fahrten.some(({ f }) => istPkw(f) && f.grund)) w.OBJ7 = true;
     if (mittel.has("fahrrad")) w.OBJ8 = true;
 
     const fahrkarte = fahrten.reduce((s, { f }) => s + (Number(f.fahrkarte) || 0), 0);
@@ -464,6 +583,7 @@
     const g = grund || grundVorschlag(fahrten);
     w.Grund_der_RKR = grundZeile(g.kuerzel, g.text);
     if ((g.noch || "").trim()) w.Grund_der_RKR1 = g.noch.trim();
+    else if (/Daten s\. Anlage/.test(g.text || "")) w.Grund_der_RKR1 = datenText(fahrten);  // das Formular verlangt die Reisedaten
 
     const siehe = "siehe Anlage 035_016";
     Object.assign(w, { Beginn_der_Dienstreise: siehe, Beginn_des_Dienstgeschaefts: siehe,
@@ -626,7 +746,8 @@
    * Tagesfahrten: ein Antrag 035_002 + Anlage(n) 035_016. Jede mehrtägige Reise: ein eigener Antrag.
    * Liefert die Gesamtdatei und jedes Teil einzeln (zum getrennten Speichern und für die Vorschau).
    */
-  async function erzeugePdf(PDFLib, { profil, fahrten, antragBytes, anlageBytes, grund }) {
+  async function erzeugePdf(PDFLib, { profil, fahrten, antragBytes, anlageBytes, grund, orte }) {
+    if (orte) profil = vollesProfil(profil, orte);
     const sortiert = [...fahrten].sort((x, y) => (x.f.datum + x.f.abfahrt).localeCompare(y.f.datum + y.f.abfahrt));
     const tagesfahrten = sortiert.filter(({ r }) => !r.mehrtaegig);
     const mehrtaegig = sortiert.filter(({ r }) => r.mehrtaegig);
@@ -668,7 +789,7 @@
 
   const Kern = { SATZ_KLEIN, SATZ_GROSS, SATZ_FAHRRAD, DECKEL_KLEIN, TAGEGELD, TAGEGELD_VOLL, GRUENDE,
     UEBERNACHTUNG_PAUSCHAL, UEBERNACHTUNG_GRENZE, UEBERNACHTUNG_KOMPAKT,
-    isoHeute, deDatum, fristEnde, berechne, istMehrtaegig, g2Vorschlag, g4Vorschlag, RKR_ARTEN, grundVorschlag, werteAntrag, werteAntragMehrtaegig, werteAnlage, erzeugePdf, eur, km };
+    isoHeute, deDatum, fristEnde, berechne, istMehrtaegig, istPkw, zaehltKm, vollesProfil, ortUmbenennen, entwurfAusKi, g2Vorschlag, g4Vorschlag, RKR_ARTEN, grundVorschlag, werteAntrag, werteAntragMehrtaegig, werteAnlage, erzeugePdf, eur, km };
   if (typeof module !== "undefined" && module.exports) module.exports = Kern;
   else root.Kern = Kern;
 })(typeof globalThis !== "undefined" ? globalThis : this);

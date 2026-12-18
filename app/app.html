@@ -194,8 +194,8 @@ nav.tabs button[aria-current="page"] { color: var(--accent); }
 "use strict";
 const K = window.Kern;
 const APP_VERSION = "/*VERSION*/";
-const TYPEN = { wohnung: "Wohnung", ausbildungsschule: "Ausbildungsschule", seminar: "Studienseminar", sonstiges: "Sonstiger Ort" };
-const MITTEL = { pkw: "Pkw", mitfahrt: "Mitfahrt", oepnv: "Bus/Bahn", fahrrad: "Fahrrad" };
+const TYPEN = { wohnung: "Wohnung", ausbildungsschule: "Ausbildungsschule", seminar: "Studienseminar", sonstiges: "Sonstiger Ort", treffpunkt: "Treffpunkt (z. B. Pendlerparkplatz, kein Dienstgeschäft)" };
+const MITTEL = { pkw: "Pkw", zubringer: "Pkw bis Treffpunkt, dann Mitfahrt", mitfahrt: "Mitfahrt", oepnv: "Bus/Bahn", fahrrad: "Fahrrad" };
 
 // Ausbildungsschulen des Studienseminars Osnabrück für berufsbildende Schulen
 // (Quelle: studienseminar-os.de/unsere-ausbildungsschulen, abgerufen 04.11.2026; dazu BBS I Aurich und BBS II Leer,
@@ -412,6 +412,7 @@ function viewFahrten() {
       <div class="muted small">${fristen.length ? `Erste Frist endet am ${K.deDatum(fristen[0])}` : "Keine Frist offen"}</div></div>
       <div class="betrag"><span class="eyebrow">voraussichtlich</span><span class="num">${K.eur(summe)} €</span>
         <span class="small" style="opacity:.8">davon Tagegeld ${K.eur(okOffen.reduce((s, { r }) => s + r.tagegeld, 0))} €</span></div></div></div>`;
+  html += satzKarte();
   if (!alle.length) {
     html += `<div class="card stack" style="margin-top:16px"><h3>Noch keine Fahrten</h3><p class="muted">Tippe auf „Neue Fahrt“, am besten direkt nach dem Seminar. Datum, Route und Uhrzeiten reichen.</p></div>`;
   }
@@ -434,7 +435,79 @@ function viewFahrten() {
   return html;
 }
 
+// ---------- Fahrt in einem Satz (nur wo Claude erreichbar ist, z. B. als Artefakt auf claude.ai)
+const KI = { sample: null, diktat: null, laeuft: false, text: "", meldung: "", hoert: false };
+
+function satzKarte() {
+  if (!KI.sample || !eingerichtet()) return "";
+  return `<form class="card stack" id="satz-form" style="margin-top:16px"><label for="satz">Fahrt in einem Satz eintragen
+      <textarea id="satz" rows="2" placeholder="z. B. Heute mit dem Auto bis zum Pendlerparkplatz, ab da bei Simon mit. Los 7 Uhr, Seminar 8:30 bis 14:30, 16 Uhr zurück.">${esc(KI.text)}</textarea></label>
+    <div class="row"><button class="btn primary" type="submit" ${KI.laeuft ? "disabled" : ""}>${KI.laeuft ? "Claude liest …" : "Als Fahrt vorbereiten"}</button>
+      ${KI.diktat ? `<button type="button" class="btn" id="satz-mic" aria-pressed="${KI.hoert}">${KI.hoert ? "Zuhören beenden" : "Sprechen"}</button>` : ""}</div>
+    ${KI.meldung ? `<div class="banner warn">${esc(KI.meldung)}</div>` : ""}
+    <span class="hint">Claude füllt das Formular vor. Du prüfst es und tippst auf „Fahrt speichern“.</span></form>`;
+}
+
+async function fahrtAusSatz(text) {
+  if (!KI.sample || KI.laeuft || !text.trim()) return;
+  KI.text = text; KI.laeuft = true; KI.meldung = ""; render();
+  const o = orte();
+  const alle = fahrten();
+  const letzte = alle[0];
+  const heute = K.isoHeute();
+  const wochentag = new Date(heute + "T12:00:00").toLocaleDateString("de-DE", { weekday: "long" });
+  const auftrag = `Du wandelst die kurze Angabe einer Lehrkraft zu einer Dienstfahrt in JSON um. Antworte nur mit einem JSON-Objekt.
+Heute ist ${wochentag}, ${heute}. „Gestern“, „Montag“ usw. rechnest du von heute aus in ein Datum um.
+Bekannte Orte (in "route" nur genau diese Namen verwenden): ${JSON.stringify(o.orte.map((x) => ({ name: x.name, art: TYPEN[x.typ] || x.typ, adresse: x.adresse })))}
+Letzte Fahrt als Vorlage: ${JSON.stringify(letzte ? { route: letzte.route, verkehrsmittel: letzte.verkehrsmittel, abfahrt: letzte.abfahrt, veranstVon: letzte.veranstVon, veranstBis: letzte.veranstBis, ankunft: letzte.ankunft } : null)}
+Verkehrsmittel: "pkw" = selbst mit dem Auto gefahren; "zubringer" = mit dem eigenen Auto nur bis zu einem Treffpunkt (z. B. Pendlerparkplatz), ab dort bei jemandem mitgefahren – dann enthält route nur den Weg bis zum Treffpunkt und zurück; "mitfahrt" = die ganze Strecke mitgefahren; "oepnv" = Bus/Bahn; "fahrrad".
+Felder: datum (JJJJ-MM-TT), route (Liste der Ortsnamen mit Hin- und Rückfahrt, meist zurück zum Start), abfahrt, ankunft, veranstVon, veranstBis, unterrichtVon, unterrichtBis (je "HH:MM" oder ""), verkehrsmittel, fahrer (wer gefahren ist, bei zubringer oder mitfahrt), mitfahrende (wer bei mir mitgefahren ist), anlass ("a" = Seminarveranstaltung, "d" = sonstiger Anlass), anlassText, rueckfrage (ein kurzer Satz, wenn ein Ort unbekannt ist oder etwas Wichtiges fehlt, sonst "").
+Nicht genannte Uhrzeiten aus der Vorlage übernehmen, wenn die Route gleich ist, sonst "" lassen. Nichts erfinden.
+Angabe: """${text}"""`;
+  try {
+    const j = await KI.sample.json(auftrag);
+    const { entwurf, hinweise } = K.entwurfAusKi(j, o, alle, heute);
+    KI.text = ""; KI.laeuft = false;
+    ui.draft = entwurf; ui.satzHinweise = hinweise;
+    gehe("edit");
+  } catch (e) {
+    KI.laeuft = false;
+    KI.meldung = e && e.code === "not_granted" ? "Ohne deine Erlaubnis kann Claude den Satz nicht lesen. Trag die Fahrt über „Neue Fahrt“ ein."
+      : e && e.code === "rate_limited" ? "Gerade zu viele Anfragen. Bitte in einer Minute noch einmal."
+      : "Das hat nicht geklappt. Bitte noch einmal versuchen oder die Fahrt über „Neue Fahrt“ eintragen.";
+    render();
+  }
+}
+
+async function kiStarten() {
+  if (!window.claude?.use) return;
+  try { KI.sample = await window.claude.use("sample"); } catch (e) { KI.sample = null; }
+  try { KI.diktat = await window.claude.use("dictation"); } catch (e) { KI.diktat = null; }
+  if (KI.diktat) {
+    KI.diktat.onFinal(({ text }) => {
+      KI.text = (KI.text ? KI.text + " " : "") + text;
+      const el = $("#satz"); if (el) el.value = KI.text;
+    });
+    KI.diktat.onState(({ state }) => {
+      KI.hoert = state === "listening";
+      const b = $("#satz-mic"); if (b) { b.textContent = KI.hoert ? "Zuhören beenden" : "Sprechen"; b.setAttribute("aria-pressed", KI.hoert); }
+    });
+  }
+  if (KI.sample && ui.view === "fahrten") render();
+}
+
 function hookFahrten() {
+  ui.satzHinweise = null;  // nur ein Entwurf aus einem Satz zeigt die Hinweise
+  const sf = $("#satz-form");
+  if (sf) {
+    $("#satz").addEventListener("input", (e) => { KI.text = e.target.value; });
+    sf.addEventListener("submit", (e) => { e.preventDefault(); fahrtAusSatz($("#satz").value); });
+    const mic = $("#satz-mic");
+    if (mic) mic.addEventListener("click", () => {
+      if (KI.hoert) { KI.diktat.stop().catch(() => {}); return; }
+      KI.diktat.start().catch((err) => { if (err && err.code === "not_granted") { KI.diktat = null; render(); } });
+    });
+  }
   document.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", () => {
     const f = Store.docs[b.dataset.edit];
     ui.draft = { ...JSON.parse(JSON.stringify(f)), id: b.dataset.edit, neu: false };
@@ -491,6 +564,8 @@ function viewEdit() {
   return `<div class="top"><button class="btn ghost" id="zurueck">← Fahrten</button><h2>${d.neu ? "Neue Fahrt" : "Fahrt bearbeiten"}</h2></div>
   <form class="stack" id="form-fahrt" novalidate>
     ${d.abgerechnetAm ? `<div class="banner good">Am ${K.deDatum(d.abgerechnetAm)} abgerechnet.</div>` : ""}
+    ${d.neu && (ui.satzHinweise || []).length ? `<div class="banner warn">${ui.satzHinweise.map(esc).join("<br>")}</div>` : ""}
+    ${d.neu && ui.satzHinweise ? `<div class="banner info">Von Claude vorbereitet: bitte prüfen und dann speichern.</div>` : ""}
     <fieldset class="stack"><legend>Wann und wohin</legend>
       <label class="check" for="f-mehr"><input type="checkbox" id="f-mehr" ${d.mehrtaegig ? "checked" : ""}>Mehrtägige Reise mit Übernachtung (z. B. Kompaktseminar)</label>
       <div class="${d.mehrtaegig ? "grid2" : ""}">
@@ -543,13 +618,21 @@ function viewEdit() {
         <button type="button" data-anlass="a" aria-pressed="${d.anlass !== "d"}">Seminarveranstaltung</button>
         <button type="button" data-anlass="d" aria-pressed="${d.anlass === "d"}">Sonstiger Anlass</button></div>
       <label for="f-anlasstext" ${d.anlass === "d" ? "" : "hidden"} id="anlasstext-wrap">Welcher Anlass?<input id="f-anlasstext" value="${esc(d.anlassText)}" placeholder="z. B. Hospitation"></label>
+      <label for="f-dienstort">Dienstgeschäft in<select id="f-dienstort">
+        <option value="">Automatisch (aus Route und Anlass)</option>
+        ${orte().orte.filter((o) => o.typ !== "wohnung" && o.typ !== "treffpunkt").map((o) => `<option value="${esc(o.name)}" ${d.dienstort === o.name ? "selected" : ""}>${esc(o.name)}</option>`).join("")}
+      </select></label>
+      <span class="hint" id="dienstort-hint"></span>
     </fieldset>
     <fieldset class="stack"><legend>Verkehrsmittel</legend>
       <div class="seg" role="group" aria-label="Verkehrsmittel">${Object.entries(MITTEL).map(([k, l]) =>
         `<button type="button" data-mittel="${k}" aria-pressed="${d.verkehrsmittel === k}">${l}</button>`).join("")}</div>
-      <div class="stack" id="pkw-wrap" ${d.verkehrsmittel === "pkw" ? "" : "hidden"}>
-        <label for="f-mitf">Fahrgemeinschaft: wer ist mitgefahren? (freiwillig)<input id="f-mitf" value="${esc(d.mitfahrende)}" placeholder="z. B. Anna Schmidt, Jonas Weber"></label>
-        <button type="button" class="btn ghost small" id="g4" style="align-self:flex-start" ${(d.mitfahrende || "").trim() ? "" : "hidden"}>Als Fahrgemeinschaft begründen (G4, 0,38 €/km)</button>
+      <div class="stack" id="pkw-wrap" ${d.verkehrsmittel === "pkw" || d.verkehrsmittel === "zubringer" ? "" : "hidden"}>
+        <div class="stack" id="zubringer-wrap" ${d.verkehrsmittel === "zubringer" ? "" : "hidden"}>
+          <label for="f-fahrer2">Ab dem Treffpunkt gefahren ist<input id="f-fahrer2" value="${esc(d.fahrer)}" placeholder="Name der Person am Steuer"></label>
+          <span class="hint">Route nur bis zum Treffpunkt und zurück eintragen, z. B. Wohnung → Pendlerparkplatz → Wohnung. Erstattet werden nur diese km; im Antrag steht das Studienseminar als Ort und die Mitfahrt ab dem Treffpunkt.</span></div>
+        <label for="f-mitf" id="mitf-wrap" ${d.verkehrsmittel === "zubringer" ? "hidden" : ""}>Fahrgemeinschaft: wer ist mitgefahren? (freiwillig)<input id="f-mitf" value="${esc(d.mitfahrende)}" placeholder="z. B. Anna Schmidt, Jonas Weber"></label>
+        <button type="button" class="btn ghost small" id="g4" style="align-self:flex-start" ${(d.mitfahrende || "").trim() || (d.verkehrsmittel === "zubringer" && (d.fahrer || "").trim()) ? "" : "hidden"}>Als Fahrgemeinschaft begründen (G4, 0,38 €/km)</button>
         <label for="f-grund">Grund für die Pkw-Nutzung (für 0,38 €/km)<select id="f-grund">
           <option value="">Kein Grund (0,25 €/km, max. 125 €)</option>
           ${Object.entries(K.GRUENDE).map(([k, l]) => `<option value="${k}" ${d.grund === k ? "selected" : ""}>${k}: ${esc(l)}</option>`).join("")}
@@ -610,6 +693,8 @@ function renderErgebnis() {
   if (r.tagegeld) teile.push(`<span>+ Tagegeld ${K.eur(r.tagegeld)} €</span>`);
   if (r.uebernachtungsgeld || r.uebernachtungskosten) teile.push(`<span>+ Übernachtung ${K.eur(r.uebernachtungsgeld + r.uebernachtungskosten)} €</span>`);
   if (ui.draft.verkehrsmittel === "mitfahrt" && r.km) teile.push(`<span>(Mitfahrt: keine km-Erstattung)</span>`);
+  const dh = $("#dienstort-hint");
+  if (dh) dh.textContent = r.dienstgeschaeftIn ? `Im Antrag steht: ${r.dienstgeschaeftIn}` : "";
   $("#ergebnis").innerHTML = `<div class="zahlen"><span class="muted small">${teile.join(" ") || "Noch keine Berechnung"}</span>
     <span class="summe">${r.fehler.length ? "–" : K.eur(r.summe) + " €"}</span></div>
     ${r.tagegeldText ? `<div class="tagegeld ${r.tagegeld ? "ja" : ""}">${esc(r.tagegeldText)}</div>` : ""}`;
@@ -666,11 +751,17 @@ function hookEdit() {
     $("#anlasstext-wrap").hidden = d.anlass !== "d"; renderErgebnis(); }));
   document.querySelectorAll("[data-mittel]").forEach((b) => b.addEventListener("click", () => {
     d.verkehrsmittel = b.dataset.mittel; document.querySelectorAll("[data-mittel]").forEach((x) => x.setAttribute("aria-pressed", x === b));
-    $("#pkw-wrap").hidden = d.verkehrsmittel !== "pkw";
+    $("#pkw-wrap").hidden = !K.istPkw(d);
     $("#mitfahrt-wrap").hidden = d.verkehrsmittel !== "mitfahrt";
-    if (d.verkehrsmittel !== "pkw") { d.grund = ""; $("#f-grund").value = ""; $("#begr-wrap").hidden = true; }
+    $("#zubringer-wrap").hidden = d.verkehrsmittel !== "zubringer";
+    $("#mitf-wrap").hidden = d.verkehrsmittel === "zubringer";
+    g4Sichtbar();
+    if (!K.istPkw(d)) { d.grund = ""; $("#f-grund").value = ""; $("#begr-wrap").hidden = true; }
     renderErgebnis(); }));
-  bind("#f-fahrer", "fahrer");
+  $("#f-fahrer").addEventListener("input", (e) => { d.fahrer = e.target.value; $("#f-fahrer2").value = d.fahrer; renderErgebnis(); });
+  const g4Sichtbar = () => { $("#g4").hidden = !((d.mitfahrende || "").trim() || (d.verkehrsmittel === "zubringer" && (d.fahrer || "").trim())); };
+  $("#f-fahrer2").addEventListener("input", (e) => { d.fahrer = e.target.value; $("#f-fahrer").value = d.fahrer; g4Sichtbar(); renderErgebnis(); });
+  $("#f-dienstort").addEventListener("change", (e) => { d.dienstort = e.target.value; if (!d.dienstort) delete d.dienstort; entwurfMerken(); renderErgebnis(); });
   $("#tg-knopf").addEventListener("click", () => {
     const r = K.berechne(d, orte());
     d.tagegeldWahl = r.tagegeldGewaehlt ? "nein" : "ja"; entwurfMerken(); renderErgebnis();
@@ -679,9 +770,9 @@ function hookEdit() {
   const einf = $("#f-einf");
   if (einf) einf.addEventListener("change", () => { d.einfuehrung = einf.checked; entwurfMerken(); renderErgebnis(); });
   $("#rueckweg").addEventListener("click", () => { d.route = [...d.route, d.route[0]]; renderRoute(); renderErgebnis(); });
-  $("#f-mitf").addEventListener("input", (e) => { d.mitfahrende = e.target.value; $("#g4").hidden = !d.mitfahrende.trim(); renderErgebnis(); });
+  $("#f-mitf").addEventListener("input", (e) => { d.mitfahrende = e.target.value; g4Sichtbar(); renderErgebnis(); });
   $("#g4").addEventListener("click", () => {
-    d.grund = "G4"; d.begruendung = K.g4Vorschlag(d);
+    d.grund = "G4"; d.begruendung = K.g4Vorschlag(d, orte());
     $("#f-grund").value = "G4"; $("#f-begr").value = d.begruendung; $("#begr-wrap").hidden = false; $("#g2").hidden = true; renderErgebnis();
   });
   const schnell = schnellRouten().filter((r) => r.join(">") !== (d.route || []).join(">"));
@@ -749,7 +840,7 @@ function viewAbrechnen() {
   if (!a.aus) a.aus = new Set(gut.map(({ f }) => f.id));
   const gewaehlt = gut.filter(({ f }) => a.aus.has(f.id));
   const summe = gewaehlt.reduce((s, { r }) => s + r.summe, 0);
-  const kmSumme = gewaehlt.reduce((s, { f, r }) => s + (f.verkehrsmittel === "pkw" || f.verkehrsmittel === "fahrrad" ? r.km : 0), 0);
+  const kmSumme = gewaehlt.reduce((s, { f, r }) => s + (K.zaehltKm(f) ? r.km : 0), 0);
   const abgerechnet = fahrten().filter((f) => f.abgerechnetAm);
   const gruppen = {};
   abgerechnet.forEach((f) => { (gruppen[f.abgerechnetAm] = gruppen[f.abgerechnetAm] || []).push(f); });
@@ -889,7 +980,7 @@ function hookAbrechnen() {
     let out;
     try {
       if (!window.PDFLib) throw new Error("Die PDF-Bibliothek ist nicht geladen. Bitte mit Internetverbindung neu laden.");
-      out = await K.erzeugePdf(window.PDFLib, { profil: fuerPdf, fahrten: gewaehlt, antragBytes: b64("#pdf-antrag"), anlageBytes: b64("#pdf-anlage"),
+      out = await K.erzeugePdf(window.PDFLib, { profil: fuerPdf, orte: orte(), fahrten: gewaehlt, antragBytes: b64("#pdf-antrag"), anlageBytes: b64("#pdf-anlage"),
         grund: { kuerzel: a.grund.kuerzel, text: a.grund.text, noch: a.grund.noch } });
     } catch (err) {
       status.innerHTML = `<div class="banner bad">${esc(err.message || "PDF konnte nicht erstellt werden.")}</div>`;
@@ -1157,7 +1248,7 @@ function hookEinstellungen() {
     if (feld === "name") {
       if (!wert || o.orte.some((x, j) => j !== i && x.name === wert)) { toast("Der Kurzname muss eindeutig sein"); el.value = alt; return; }
       o.entfernungen.forEach((e) => { if (e.a === alt) e.a = wert; if (e.b === alt) e.b = wert; });
-      for (const f of fahrten()) if ((f.route || []).includes(alt)) { const { id, ...rest } = f; await Store.put(id, { ...rest, route: f.route.map((s) => (s === alt ? wert : s)) }); }
+      for (const f of fahrten()) if ((f.route || []).includes(alt) || f.dienstort === alt) { const { id, ...rest } = f; await Store.put(id, K.ortUmbenennen(rest, alt, wert)); }
     }
     o.orte[i][feld] = wert; delete o.beispiel; await speichereOrte(o);
   }));
@@ -1261,6 +1352,7 @@ async function beispielLaden() {
 document.querySelectorAll("nav.tabs button").forEach((b) => b.addEventListener("click", () => { if (b.dataset.tab === "abrechnen") ui.abr = null; gehe(b.dataset.tab); }));
 Store.listeners.push(() => { if (ui.view === "fahrten" || ui.view === "abrechnen" || ui.fehler) render(); });
 Store.init();
+kiStarten();
 // Nur auf der Webseite (dort steht ein Manifest im Kopf): Offline-Betrieb und „Zum Home-Bildschirm“.
 // In der Datei, in der Android-App und auf claude.ai gibt es kein Manifest, dort passiert nichts.
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost") && document.querySelector('link[rel="manifest"]')) {
